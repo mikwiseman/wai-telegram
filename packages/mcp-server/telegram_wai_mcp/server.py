@@ -916,8 +916,8 @@ async def list_tools() -> list[Tool]:
                     },
                     "chat_ids": {
                         "type": "array",
-                        "items": {"type": "string", "format": "uuid"},
-                        "description": "Optional: Limit search to one or more chat IDs",
+                        "items": {"type": "string"},
+                        "description": 'Limit search to chat UUIDs or "me" for Saved Messages',
                     },
                     "limit": {
                         "type": "integer",
@@ -1067,7 +1067,7 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "chat_id": {
                         "type": "string",
-                        "description": "The chat ID to read messages from",
+                        "description": 'The chat UUID, or "me" for Saved Messages',
                     },
                     "limit": {
                         "type": "integer",
@@ -2217,6 +2217,12 @@ def format_send_result(result: dict, action: str) -> list[TextContent]:
     ]
     if chat_id == "me":
         lines.append("Destination: Saved Messages (Избранное) of the connected account")
+        if result.get("saved_history_verified") is False:
+            lines[0] = (
+                "Telegram accepted the file but history is unverified. Do not resend automatically."
+            )
+        elif result.get("saved_history_verified") is True:
+            lines.append("Verified file name and size in Telegram Saved Messages history.")
     file_name = result.get("file_name")
     if file_name:
         lines.append(f"File: {file_name}")

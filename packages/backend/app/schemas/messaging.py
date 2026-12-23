@@ -23,6 +23,7 @@ class SendMessageResponse(BaseModel):
 
 
 class SendFileResponse(BaseModel):
+    saved_history_verified: bool | None = None
     telegram_message_id: int
     chat_id: str
     file_name: str | None = None

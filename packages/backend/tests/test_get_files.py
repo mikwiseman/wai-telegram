@@ -749,3 +749,66 @@ async def test_a_malformed_argument_is_named_rather_than_crashing(
 
     with pytest.raises(ToolInputError, match=expected):
         await _files(db_session, test_user, **arguments)
+
+
+async def test_saved_receipt_works_in_browse_locator_message_and_history(
+    db_session, test_user, auth_client
+):
+    from app.models.session import TelegramSession
+
+    other = await _chat(db_session, test_user, title="Saved Messages")
+    saved = await _chat(db_session, test_user, telegram_chat_id=88, title="Owner")
+    db_session.add(
+        TelegramSession(
+            user_id=test_user.id,
+            telegram_user_id=88,
+            phone_number="test",
+            session_string="test",
+            is_active=True,
+        )
+    )
+    await _message(db_session, other, 71, media_file_name="different.txt")
+    await _message(db_session, saved, 71, media_file_name="saved.txt")
+    locator = {"chat_id": "me", "telegram_message_id": 71}
+    for args in ({"chat_ids": ["me"]}, {"files": [locator]}):
+        response = await _files(db_session, test_user, **args)
+        assert [row["media_file_name"] for row in response["files"]] == ["saved.txt"]
+    result = await execute_data_tool(db_session, test_user.id, "get_message", locator)
+    assert result["chat_id"] == str(saved.id)
+    assert locator["chat_id"] == "me"
+    history = await auth_client.get("/api/v1/chats/me/messages")
+    assert history.status_code == 200
+    assert [row["media_file_name"] for row in history.json()["messages"]] == [
+        "saved.txt"
+    ]
+
+
+async def test_missing_self_never_falls_back_to_an_unfiltered_search(
+    db_session, test_user
+):
+    chat = await _chat(db_session, test_user, title="Saved Messages")
+    await _message(db_session, chat, 71, media_file_name="different.txt")
+    with pytest.raises(ToolInputError, match="Saved Messages"):
+        await _files(db_session, test_user, chat_ids=["me"])
+
+
+@pytest.mark.parametrize("owners", [[(88, False)], [(88, True), (89, True)]])
+async def test_saved_messages_rejects_inactive_or_ambiguous_sessions(
+    db_session, test_user, owners
+):
+    from app.models.session import TelegramSession
+
+    await _chat(db_session, test_user, telegram_chat_id=88)
+    for peer, active in owners:
+        db_session.add(
+            TelegramSession(
+                user_id=test_user.id,
+                telegram_user_id=peer,
+                phone_number="test",
+                session_string="test",
+                is_active=active,
+            )
+        )
+    await db_session.flush()
+    with pytest.raises(ToolInputError, match="Saved Messages"):
+        await _files(db_session, test_user, chat_ids=["me"])

@@ -28,6 +28,7 @@ from app.services.media_access import MEDIA_DOWNLOAD_TOKEN_TTL
 from app.services.messaging_service import clear_draft as clear_telegram_draft
 from app.services.messaging_service import list_drafts as list_telegram_drafts
 from app.services.messaging_service import save_draft as save_telegram_draft
+from app.services.messaging_service import saved_chat_id
 from app.services.file_browse_service import (
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MEDIA_TYPES,
@@ -85,8 +86,12 @@ class ToolDefinition:
         }
 
 
+_READ_CHAT_ID = {
+    "type": "string",
+    "description": 'Chat UUID or "me" for Saved Messages',
+}
 _MESSAGE_LOCATOR = {
-    "chat_id": {"type": "string", "format": "uuid"},
+    "chat_id": _READ_CHAT_ID,
     "telegram_message_id": {"type": "integer", "minimum": 1},
 }
 
@@ -113,7 +118,7 @@ TOOL_DEFINITIONS = (
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 40,
-                    "items": {"type": "string", "format": "uuid"},
+                    "items": _READ_CHAT_ID,
                 },
                 "chat_types": {
                     "type": "array",
@@ -144,7 +149,8 @@ TOOL_DEFINITIONS = (
     ToolDefinition(
         "get_files",
         "List and download the files shared in Telegram chats - documents, "
-        "photos, videos, voice notes - with their metadata. Filter by chat_ids, "
+        'photos, videos, voice notes - with their metadata. Use chat_ids=["me"] '
+        'or files=[{chat_id:"me", telegram_message_id:...}] for Saved Messages. Filter by chat_ids, '
         "sender, date_from/date_to, media_types, extensions, file_name and "
         "from_me; results are newest first and cursor-paginated. No "
         'query is needed, so this is how you answer "what was shared in this chat '
@@ -182,7 +188,7 @@ TOOL_DEFINITIONS = (
                 },
                 "chat_ids": {
                     "type": "array",
-                    "items": {"type": "string", "format": "uuid"},
+                    "items": _READ_CHAT_ID,
                 },
                 "chat_types": {
                     "type": "array",
@@ -243,7 +249,7 @@ TOOL_DEFINITIONS = (
                 },
                 "chat_ids": {
                     "type": "array",
-                    "items": {"type": "string", "format": "uuid"},
+                    "items": _READ_CHAT_ID,
                 },
                 "chat_types": {
                     "type": "array",
@@ -492,12 +498,33 @@ def _required_text(arguments: dict[str, Any], name: str) -> str:
     return value
 
 
+async def _saved_id(db: AsyncSession, user_id: UUID) -> UUID:
+    chat_id = await saved_chat_id(db, user_id)
+    if chat_id is None:
+        raise ToolInputError("Saved Messages not synced for the active account")
+    return chat_id
+
+
+async def _read_chat_ids(
+    db: AsyncSession, user_id: UUID, arguments: dict[str, Any]
+) -> list[UUID] | None:
+    values = arguments.get("chat_ids")
+    if isinstance(values, list) and "me" in values:
+        saved = await _saved_id(db, user_id)
+        values = [saved if item == "me" else item for item in values]
+    return _uuid_list({"chat_ids": values}, "chat_ids")
+
+
 async def _message_row(
     db: AsyncSession,
     user_id: UUID,
     arguments: dict[str, Any],
 ) -> tuple[TelegramMessage, TelegramChat, MediaObject | None]:
-    chat_id = _required_uuid(arguments, "chat_id")
+    chat_id = (
+        await _saved_id(db, user_id)
+        if arguments.get("chat_id") == "me"
+        else _required_uuid(arguments, "chat_id")
+    )
     telegram_message_id = _required_int(arguments, "telegram_message_id")
     row = (
         await db.execute(
@@ -634,7 +661,7 @@ async def _search_messages(
     request = SearchRequest(
         query=query,
         mode=arguments.get("mode", "hybrid"),
-        chat_ids=arguments.get("chat_ids"),
+        chat_ids=await _read_chat_ids(db, user_id, arguments),
         chat_types=arguments.get("chat_types"),
         date_from=arguments.get("date_from"),
         date_to=arguments.get("date_to"),
@@ -661,19 +688,27 @@ _FILTER_KEYS = (
 )
 
 
-def _locator_pairs(values: Any) -> list[tuple[UUID, int]]:
+async def _locator_pairs(
+    db: AsyncSession, user_id: UUID, values: Any
+) -> list[tuple[UUID, int]]:
     if not isinstance(values, list) or not values:
         raise ToolInputError("files must be a non-empty array of message locators")
     if len(values) > MAX_LOCATORS:
         raise ToolInputError(f"files accepts at most {MAX_LOCATORS} message locators")
     pairs: list[tuple[UUID, int]] = []
+    saved = None
     for value in values:
         if not isinstance(value, dict):
             raise ToolInputError(
                 "each files entry must be {chat_id, telegram_message_id}"
             )
+        if value.get("chat_id") == "me":
+            saved = saved or await _saved_id(db, user_id)
+            chat_id = saved
+        else:
+            chat_id = _required_uuid(value, "chat_id")
         pair = (
-            _required_uuid(value, "chat_id"),
+            chat_id,
             _required_int(value, "telegram_message_id"),
         )
         if pair not in pairs:
@@ -955,7 +990,7 @@ async def _get_files(
     try:
         media_types = normalize_media_types(arguments.get("media_types"))
         filters = {
-            "chat_ids": _uuid_list(arguments, "chat_ids"),
+            "chat_ids": await _read_chat_ids(db, user_id, arguments),
             "chat_types": _chat_type_list(arguments, "chat_types"),
             "date_from": _optional_datetime(arguments, "date_from"),
             "date_to": _optional_datetime(arguments, "date_to", end_of_day=True),
@@ -985,7 +1020,7 @@ async def _get_files(
     if locators is not None:
         mode = "locators"
         rows, not_found = await list_files_by_locators(
-            db, user_id, _locator_pairs(locators)
+            db, user_id, await _locator_pairs(db, user_id, locators)
         )
         entries = [build_file_entry(user_id, row) for row in rows]
     elif query:
@@ -1467,7 +1502,7 @@ async def _get_inbox(
             isinstance(arguments[name], bool) or not isinstance(arguments[name], int)
         ):
             raise ToolInputError(f"{name} must be an integer")
-    chat_ids = _uuid_list(arguments, "chat_ids")
+    chat_ids = await _read_chat_ids(db, user_id, arguments)
     if chat_ids:
         chat_ids = list(dict.fromkeys(chat_ids))
         if len(chat_ids) > 40:

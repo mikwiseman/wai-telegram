@@ -37,6 +37,7 @@ from telethon.utils import get_peer_id
 
 from app.core.config import get_settings
 from app.models.chat import ChatType, TelegramChat
+from app.models.session import TelegramSession
 from app.services.telegram_client import get_client
 from app.services.telegram_rich_drafts import (
     read_peer_draft,
@@ -119,6 +120,25 @@ def _sanitize_file_name(name: str) -> str:
         suffix = Path(name).suffix[:20]
         name = name[: 200 - len(suffix)] + suffix
     return name or "file"
+
+
+async def saved_chat_id(db: AsyncSession, user_id: UUID) -> UUID | None:
+    """Resolve the active account's synced self dialog without guessing by title."""
+    active_peers = (
+        select(TelegramSession.telegram_user_id)
+        .where(TelegramSession.user_id == user_id, TelegramSession.is_active.is_(True))
+        .limit(2)
+    )
+    sessions = (await db.scalars(active_peers)).all()
+    if len(sessions) != 1 or sessions[0] is None:
+        return None
+    return await db.scalar(
+        select(TelegramChat.id).where(
+            TelegramChat.user_id == user_id,
+            TelegramChat.telegram_chat_id == sessions[0],
+            TelegramChat.chat_type == ChatType.PRIVATE,
+        )
+    )
 
 
 async def _get_chat(db: AsyncSession, user_id: UUID, chat_id: UUID) -> TelegramChat:
@@ -543,6 +563,24 @@ def _outbound_directory():
     return tempfile.TemporaryDirectory(prefix="wai-outbound-", dir=work_parent)
 
 
+async def _verify_saved_file(client, message_id: int, path: Path) -> bool:
+    # Read through the actual self dialog. For private chats an ids-only
+    # getMessages call is account-wide and does not verify the destination.
+    try:
+        async with asyncio.timeout(10):
+            rows = await client.get_messages(
+                InputPeerSelf(), limit=1, offset_id=message_id + 1
+            )
+        if not rows or rows[0].id != message_id or not rows[0].document:
+            return False
+        file = rows[0].file
+        return file.name == path.name and file.size == path.stat().st_size
+    except Exception as exc:
+        # Telegram already accepted the write. Keep its receipt even on read failure.
+        logger.warning("Saved file readback failed (%s)", type(exc).__name__)
+        return False
+
+
 async def _send_file_path(
     db: AsyncSession,
     user_id: UUID,
@@ -571,11 +609,16 @@ async def _send_file_path(
         result = await client.send_file(
             entity, str(path), caption=caption, file_name=path.name, **options
         )
-        return {
+        receipt = {
             "telegram_message_id": result.id,
             "chat_id": str(chat_id),
             "file_name": path.name,
         }
+        if chat_id == "me":
+            receipt["saved_history_verified"] = await _verify_saved_file(
+                client, result.id, path
+            )
+        return receipt
     except (RPCError, ConnectionError, OSError) as e:
         if is_session_authorization_error(e):
             await invalidate_client_authorization(client, user_id, e)

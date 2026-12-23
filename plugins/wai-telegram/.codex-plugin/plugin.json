@@ -1,6 +1,6 @@
 {
   "name": "wai-telegram",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Поиск, контекст, незавершённые разговоры, персональные черновики и отправка себе в Telegram.",
   "author": {
     "name": "Mik Wiseman"

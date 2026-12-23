@@ -1133,3 +1133,12 @@ async def test_every_advertised_tool_has_a_dispatch_branch():
         content = result.content if hasattr(result, "content") else result
         text = " ".join(item.text for item in content if hasattr(item, "text"))
         assert "Unknown tool" not in text, name
+
+
+def test_uncertain_saved_history_keeps_receipt_without_claiming_success():
+    result = server.format_send_result(
+        {"chat_id": "me", "telegram_message_id": 71, "saved_history_verified": False},
+        "File sent",
+    )[0].text
+    assert "successfully" not in result
+    assert "71" in result and "Do not resend" in result
