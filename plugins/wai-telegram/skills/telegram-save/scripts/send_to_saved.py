@@ -1,14 +1,44 @@
 #!/usr/bin/env python3
 """Stream one local file to Saved Messages. Standard library only; never retries a send."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import http.client
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+
+
+DEFAULT_ORIGIN = "https://telegram.waiwai.is"
+
+
+def upload_config() -> tuple[str, str]:
+    """A Mac agent may start before its login environment is configured."""
+    url = os.environ.get("TELEGRAM_AI_URL", DEFAULT_ORIGIN)
+    key = os.environ.get("TELEGRAM_AI_KEY")
+    if key is not None or sys.platform != "darwin" or url.rstrip("/") != DEFAULT_ORIGIN:
+        return url, key or ""
+
+    def login_value(name: str) -> str:
+        return subprocess.check_output(
+            ["/bin/launchctl", "getenv", name],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).strip()
+
+    # Never borrow a login key for a redirected or differently configured host.
+    try:
+        if login_value("TELEGRAM_AI_URL").rstrip("/") == DEFAULT_ORIGIN:
+            return DEFAULT_ORIGIN, login_value("TELEGRAM_AI_KEY")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return url, ""
 
 
 def send_file(path: Path, caption: str | None = None, *, base_url: str, api_key: str) -> dict:
@@ -66,13 +96,19 @@ def send_file(path: Path, caption: str | None = None, *, base_url: str, api_key:
                 f"Wai Telegram returned HTTP {response.status}. Check access or service status; do not retry a possibly completed send automatically"
             )
         result = json.loads(raw)
-        if result.get("chat_id") != "me" or not isinstance(result.get("telegram_message_id"), int):
+        message_id = result.get("telegram_message_id")
+        if result.get("chat_id") != "me" or type(message_id) is not int or message_id <= 0:
             raise RuntimeError(
                 "Server did not confirm Saved Messages delivery; do not retry automatically"
             )
         if result.get("file_size") != size or result.get("sha256") != digest.hexdigest():
             raise RuntimeError(
                 "Upload verification mismatch; inspect the saved file before repeating"
+            )
+        if result.get("saved_history_verified") is not True:
+            raise RuntimeError(
+                f"Telegram accepted Saved Messages #{message_id}, but history is unverified. "
+                "Check that message before doing anything else. Do not resend automatically."
             )
         return result
     finally:
@@ -85,11 +121,12 @@ def main() -> int:
     parser.add_argument("--caption")
     args = parser.parse_args()
     try:
+        base_url, api_key = upload_config()
         result = send_file(
             args.file.expanduser(),
             args.caption,
-            base_url=os.environ.get("TELEGRAM_AI_URL", "https://telegram.waiwai.is"),
-            api_key=os.environ.get("TELEGRAM_AI_KEY", ""),
+            base_url=base_url,
+            api_key=api_key,
         )
     except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
         if isinstance(error, (OSError, http.client.HTTPException)):

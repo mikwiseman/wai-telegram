@@ -169,3 +169,40 @@ async def test_saved_upload_cleans_temp_after_telegram_failure(auth_client):
     assert response.status_code == 400
     assert paths and not paths[0].exists()
     client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "result", ["match", "missing", "wrong_id", "wrong_size", "wrong_name", "offline"]
+)
+async def test_saved_upload_checks_live_history_without_resending(auth_client, result):
+    client = AsyncMock()
+    client.send_file.return_value = SimpleNamespace(id=450)
+    if result == "offline":
+        client.get_messages.side_effect = ConnectionError("disconnected")
+    else:
+        client.get_messages.return_value = (
+            []
+            if result == "missing"
+            else [
+                SimpleNamespace(
+                    id=449 if result == "wrong_id" else 450,
+                    document=object(),
+                    file=SimpleNamespace(
+                        name="other.pdf" if result == "wrong_name" else "test.pdf",
+                        size=7 if result == "wrong_size" else 4,
+                    ),
+                )
+            ]
+        )
+    with patch.object(messaging, "get_client", return_value=client):
+        response = await auth_client.post(
+            "/api/v1/messages/me/upload",
+            content=b"file",
+            headers={"X-File-Name": "test.pdf"},
+        )
+    assert response.status_code == 200
+    assert response.json()["telegram_message_id"] == 450
+    assert response.json()["saved_history_verified"] is (result == "match")
+    client.send_file.assert_awaited_once()
+    assert isinstance(client.get_messages.await_args.args[0], InputPeerSelf)
+    assert client.get_messages.await_args.kwargs == {"limit": 1, "offset_id": 451}

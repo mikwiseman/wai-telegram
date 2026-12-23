@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import UUID
 
@@ -38,6 +38,7 @@ from app.services.media_cache_service import (
     request_transcription,
 )
 from app.services.media_access import decode_media_download_token
+from app.services.messaging_service import saved_chat_id
 from app.services.media_stream_service import (
     MediaStreamUnavailable,
     open_media_stream,
@@ -249,7 +250,7 @@ async def get_chat(
 
 @router.get("/{chat_id}/messages", response_model=MessageListResponse)
 async def get_chat_messages(
-    chat_id: UUID,
+    chat_id: UUID | Literal["me"],
     user: CurrentUser,
     db: Annotated[AsyncSession, Depends(get_db)],
     limit: int = Query(default=50, ge=1, le=500),
@@ -258,6 +259,10 @@ async def get_chat_messages(
     offset: int = Query(default=0, ge=0),
 ) -> MessageListResponse:
     """Get messages for a chat (cursor pagination, offset fallback)."""
+    if chat_id == "me":
+        chat_id = await saved_chat_id(db, user.id)
+        if chat_id is None:
+            raise HTTPException(status_code=404, detail="Saved Messages not synced")
     # Verify chat ownership and get chat metadata
     result = await db.execute(
         select(TelegramChat).where(
