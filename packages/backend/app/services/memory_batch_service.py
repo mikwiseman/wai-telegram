@@ -21,6 +21,10 @@ from app.services.memory_passages import (
 
 logger = logging.getLogger(__name__)
 
+# A batch absent from the provider's list for this long was never created.
+NEVER_REGISTERED_AFTER = timedelta(days=1)
+CLOCK_SKEW = timedelta(hours=1)
+
 
 async def seed_days() -> int:
     async with get_db_context() as db:
@@ -443,6 +447,26 @@ async def _apply_output(client, batch, remote):
     )
 
 
+async def _find_by_receipt(client, batches) -> dict:
+    """Find uncertain batches in the provider's list, which is newest first.
+
+    Stops at the oldest one's age and keeps only the matches: the full history
+    is tens of thousands of batches, and this runs every minute.
+    """
+    wanted = {str(batch["id"]) for batch in batches}
+    oldest = (min(batch["created_at"] for batch in batches) - CLOCK_SKEW).timestamp()
+    found = {}
+    async for item in client.batches.list(limit=100):
+        if item.created_at < oldest:
+            break
+        receipt = (item.metadata or {}).get("memory_batch")
+        if receipt in wanted:
+            found[receipt] = item
+            if len(found) == len(wanted):
+                break
+    return found
+
+
 async def reconcile_batches(client):
     async with get_db_context() as db:
         pending = [
@@ -464,13 +488,18 @@ async def reconcile_batches(client):
                 await _release(batch, "interrupted_before_submit", count_failure=False)
                 continue
             if remote_by_receipt is None:
-                remote_by_receipt = {}
-                async for item in client.batches.list(limit=100):
-                    receipt = (item.metadata or {}).get("memory_batch")
-                    if receipt:
-                        remote_by_receipt[receipt] = item
+                remote_by_receipt = await _find_by_receipt(
+                    client,
+                    [
+                        row
+                        for row in pending
+                        if not row["provider_id"] and row["status"] != "prepared"
+                    ],
+                )
             remote = remote_by_receipt.get(str(batch["id"]))
             if remote is None:
+                if datetime.now(UTC) - batch["created_at"] > NEVER_REGISTERED_AFTER:
+                    await _release(batch, "never_registered", count_failure=False)
                 continue
             await _batch_update(
                 batch["id"], provider_id=remote.id, status=remote.status
@@ -490,6 +519,9 @@ async def reconcile_batches(client):
 async def run_memory_batch_pass(*, prepare_limit=25, submit_limit=2):
     if not get_settings().memory_batch_enabled:
         return {"enabled": False}
+    if not indexing_has_capacity():
+        # Finished results could not be saved, so don't download them either.
+        return {"paused": "disk_capacity"}
     client = await get_openai_client()
     expected_org = get_settings().memory_batch_organization
     if expected_org:

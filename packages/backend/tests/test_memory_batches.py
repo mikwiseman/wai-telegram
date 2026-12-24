@@ -278,3 +278,94 @@ async def test_postgres_memory_edits_deletion_scope_and_idempotent_import():
                 await transaction.rollback()
     finally:
         await engine.dispose()
+
+
+class Listing:
+    """Remote batches, newest first, counting how many were read."""
+
+    def __init__(self, items):
+        self.items = items
+        self.read = 0
+
+    def __call__(self, limit):
+        return self
+
+    async def __aiter__(self):
+        for item in self.items:
+            self.read += 1
+            yield item
+
+
+def remote_batch(created_at, receipt=None):
+    return SimpleNamespace(
+        id=f"batch_{receipt}",
+        status="in_progress",
+        created_at=int(created_at.timestamp()),
+        metadata={"memory_batch": str(receipt)} if receipt else None,
+    )
+
+
+async def reconcile_unknown(created_at, items):
+    row = {
+        "id": uuid4(),
+        "provider_id": None,
+        "status": "unknown",
+        "created_at": created_at,
+    }
+    listing = Listing(
+        [remote_batch(at, row["id"] if own else uuid4()) for at, own in items]
+    )
+    db = AsyncMock()
+    db.execute.return_value = MagicMock()
+    db.execute.return_value.mappings.return_value = [row]
+    client = MagicMock()
+    client.batches.list = listing
+    with (
+        patch.object(service, "get_db_context", lambda: mock_db(db)),
+        patch.object(service, "_release", new_callable=AsyncMock) as release,
+        patch.object(service, "_batch_update", new_callable=AsyncMock) as update,
+    ):
+        await service.reconcile_batches(client)
+    return listing, release, update
+
+
+async def test_uncertain_batch_is_found_without_reading_all_history():
+    now = datetime.now(UTC)
+    old = [(now - timedelta(days=n), False) for n in range(1, 500)]
+    listing, release, update = await reconcile_unknown(now, [(now, True), *old])
+    assert listing.read == 1
+    assert update.await_args_list[0].kwargs["provider_id"].startswith("batch_")
+    release.assert_not_awaited()
+
+
+async def test_recent_uncertain_batch_is_kept_and_listing_stops_at_its_age():
+    now = datetime.now(UTC)
+    old = [(now - timedelta(days=n), False) for n in range(1, 500)]
+    listing, release, update = await reconcile_unknown(now, old)
+    assert listing.read == 1
+    release.assert_not_awaited()
+    update.assert_not_awaited()
+
+
+async def test_batch_the_provider_never_registered_is_released_after_a_day():
+    created = datetime.now(UTC) - timedelta(days=2)
+    listing, release, _ = await reconcile_unknown(
+        created, [(created - timedelta(days=1), False)]
+    )
+    assert release.await_args.args[1] == "never_registered"
+    assert release.await_args.kwargs == {"count_failure": False}
+
+
+async def test_full_disk_pauses_the_pass_before_any_request():
+    client = AsyncMock()
+    with (
+        patch.object(
+            service, "get_settings", lambda: SimpleNamespace(memory_batch_enabled=True)
+        ),
+        patch.object(service, "indexing_has_capacity", return_value=False),
+        patch.object(service, "get_openai_client", client),
+        patch.object(service, "reconcile_batches", new_callable=AsyncMock) as reconcile,
+    ):
+        assert await service.run_memory_batch_pass() == {"paused": "disk_capacity"}
+    client.assert_not_awaited()
+    reconcile.assert_not_awaited()
